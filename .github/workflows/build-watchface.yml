@@ -1,0 +1,83 @@
+name: Build Tally Counter Watchface (Watch S5 41mm)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Pillow
+        shell: bash
+        run: pip install pillow
+
+      - name: Download EasyFace V451
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path easyface, output, proj/output, dist | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/m0tral/EasyFace/releases/download/V451/EasyFace_Gen2_CompilerV451.zip" -OutFile "easyface.zip"
+          Expand-Archive -Path "easyface.zip" -DestinationPath "easyface" -Force
+
+      - name: Convert PNGs to LVGL .bin & Build Project
+        shell: bash
+        run: |
+          cat << 'PYEOF' > convert.py
+          import os, glob, struct, shutil
+          from PIL import Image
+
+          os.makedirs("proj/app/lua", exist_ok=True)
+          os.makedirs("proj/AOD", exist_ok=True)
+          os.makedirs("output", exist_ok=True)
+          os.makedirs("proj/output", exist_ok=True)
+
+          # Copy base EasyFace templates
+          ref_dir = "easyface/s/MiBand8Pro/AnalogTime/app/lua"
+          if not os.path.isdir(ref_dir):
+              hits = glob.glob("easyface/**/AnalogTime/app/lua", recursive=True)
+              ref_dir = hits[0]
+
+          ref_bin = open(os.path.join(ref_dir, "img_0001.bin"), "rb").read()
+          ref_hdr = struct.unpack("<I", ref_bin[:4])[0]
+          cf = ref_hdr & 0x1F
+          rw = (ref_hdr >> 10) & 0x7FF
+          rh = (ref_hdr >> 21) & 0x7FF
+          bpp = (len(ref_bin) - 4) // (rw * rh)
+          print(f"Detected ref format: cf={cf}, rw={rw}, rh={rh}, bpp={bpp}")
+
+          def png_to_bin(src_png, dst_bin):
+              im = Image.open(src_png).convert("RGBA")
+              w, h = im.size
+              header = (cf & 0x1F) | ((w & 0x7FF) << 10) | ((h & 0x7FF) << 21)
+              px = im.load()
+              out = bytearray(struct.pack("<I", header))
+              if bpp == 3:
+                  # RGB565 + A8 little endian
+                  for y in range(h):
+                      for x in range(w):
+                          r, g, b, a = px[x, y]
+                          rgb565 = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+                          out.extend(struct.pack("<HB", rgb565, a))
+              else:
+                  # Fallback BGRA8888
+                  for y in range(h):
+                      for x in range(w):
+                          r, g, b, a = px[x, y]
+                          out.extend(bytes([b, g, r, a]))
+              open(dst_bin, "wb").write(out)
+
+          # Convert background & sprites
+          png_to_bin("res/bg.png", "proj/app/lua/img_0001.bin")
+          for d in range(10):
+              png_to_bin(f"res/d{d}.png", f"proj/app/lua/d{d}.bin")
+              png_to_bin(f"res/t{d}.png", f"proj/app/lua/t{d}.bin")
+          png_to_bin("res/tcolon.png", "proj/app/lua/tcolon
