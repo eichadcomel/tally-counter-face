@@ -1,0 +1,266 @@
+name: Build Tally Counter Watchface (Watch S5 41mm)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Pillow
+        shell: bash
+        run: pip install pillow
+
+      - name: Download EasyFace & Official MiWatchLuaWatchfaces
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path easyface, output, proj/output, dist | Out-Null
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/m0tral/EasyFace/releases/latest"
+          $asset = $release.assets | Where-Object { $_.name -match "EasyFace.*zip$" } | Select-Object -First 1
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "easyface.zip"
+          Expand-Archive -Path "easyface.zip" -DestinationPath "easyface" -Force
+          git clone --depth 1 https://github.com/m0tral/MiWatchLuaWatchfaces.git s
+
+      - name: Convert PNGs to LVGL .bin & Build Project
+        shell: bash
+        run: |
+          cat << 'PYEOF' > convert.py
+          import os, glob, struct, shutil
+          from PIL import Image
+
+          os.makedirs("proj/app/lua", exist_ok=True)
+          os.makedirs("proj/AOD", exist_ok=True)
+          os.makedirs("output", exist_ok=True)
+          os.makedirs("proj/output", exist_ok=True)
+
+          # Read official MiWatchLuaWatchfaces reference template
+          ref_dir = "s/MiBand8Pro/AnalogTime/app/lua"
+
+          ref_bin = open(os.path.join(ref_dir, "img_0001.bin"), "rb").read()
+          ref_hdr = struct.unpack("<I", ref_bin[:4])[0]
+          cf = ref_hdr & 0x1F
+          rw = (ref_hdr >> 10) & 0x7FF
+          rh = (ref_hdr >> 21) & 0x7FF
+          bpp = (len(ref_bin) - 4) // (rw * rh)
+          print(f"Detected ref format: cf={cf}, rw={rw}, rh={rh}, bpp={bpp}")
+
+          def png_to_bin(src_png, dst_bin):
+              im = Image.open(src_png).convert("RGBA")
+              w, h = im.size
+              header = (cf & 0x1F) | ((w & 0x7FF) << 10) | ((h & 0x7FF) << 21)
+              px = im.load()
+              out = bytearray(struct.pack("<I", header))
+              if bpp == 3:
+                  # RGB565 + A8 little endian
+                  for y in range(h):
+                      for x in range(w):
+                          r, g, b, a = px[x, y]
+                          rgb565 = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+                          out.extend(struct.pack("<HB", rgb565, a))
+              else:
+                  # Fallback BGRA8888
+                  for y in range(h):
+                      for x in range(w):
+                          r, g, b, a = px[x, y]
+                          out.extend(bytes([b, g, r, a]))
+              open(dst_bin, "wb").write(out)
+
+          # Convert background & sprites
+          png_to_bin("res/bg.png", "proj/app/lua/img_0001.bin")
+          for d in range(10):
+              png_to_bin(f"res/d{d}.png", f"proj/app/lua/d{d}.bin")
+              png_to_bin(f"res/t{d}.png", f"proj/app/lua/t{d}.bin")
+          png_to_bin("res/tcolon.png", "proj/app/lua/tcolon.bin")
+          shutil.copy("res/preview.png", "proj/preview.png")
+
+          # Build minimal AMOLED AOD (DD/MM Malaysia format)
+          aod_bg = Image.new("RGBA", (466, 466), (0, 0, 0, 255))
+          aod_bg.save("proj/AOD/aod_bg.png")
+          aod_fprj = (
+              '<?xml version="1.0" encoding="utf-16" ?>\n'
+              '<FaceProject DeviceType="462">\n'
+              '    <Screen Title="Tally Counter AOD" Bitmap="aod_bg.png">\n'
+              '        <Widget Shape="30" Name="aod_bg.png" X="0" Y="0" Width="466" Height="466" Alpha="255" />\n'
+              '        <Widget Shape="32" Name="aod_h" X="143" Y="185" Width="90" Height="64" Value_Src="811" Digits="2" Alignment="2" />\n'
+              '        <Widget Shape="32" Name="aod_m" X="243" Y="185" Width="90" Height="64" Value_Src="1011" Digits="2" Alignment="0" />\n'
+              '        <Widget Shape="32" Name="aod_day" X="178" Y="262" Width="48" Height="32" Value_Src="1812" Digits="2" Alignment="2" />\n'
+              '        <Widget Shape="32" Name="aod_mon" X="242" Y="262" Width="48" Height="32" Value_Src="1012" Digits="2" Alignment="0" />\n'
+              '    </Screen>\n'
+              '</FaceProject>\n'
+          )
+          open("proj/AOD/AOD.fprj", "w", encoding="utf-16").write(aod_fprj)
+
+          root_lua = open(os.path.join(ref_dir, "root.lua"), "r", encoding="utf-8").read()
+          image_lua = open(os.path.join(ref_dir, "image.lua"), "r", encoding="utf-8").read()
+
+          body_lua = """
+          local function entry()
+              local root = createRoot(lvgl.scr_act())
+              local CX = math.floor(lvgl.HOR_RES() / 2)
+              local CY = math.floor(lvgl.VER_RES() / 2)
+
+              -- Background (466x466 edge-to-edge brushed gunmetal)
+              createImage(root.widget, {
+                  src = SCRIPT_PATH .. "img_0001.bin",
+                  x = 0,
+                  y = 0,
+              })
+
+              -- Live digital clock HH:MM inside top pill (center y=106 -> top y=89)
+              local tH1 = createImage(root.widget, { src = SCRIPT_PATH .. "t0.bin", x = CX - 50, y = CY - 144 })
+              local tH2 = createImage(root.widget, { src = SCRIPT_PATH .. "t0.bin", x = CX - 28, y = CY - 144 })
+              local tCol = createImage(root.widget, { src = SCRIPT_PATH .. "tcolon.bin", x = CX - 6, y = CY - 144 })
+              local tM1 = createImage(root.widget, { src = SCRIPT_PATH .. "t0.bin", x = CX + 6, y = CY - 144 })
+              local tM2 = createImage(root.widget, { src = SCRIPT_PATH .. "t0.bin", x = CX + 28, y = CY - 144 })
+
+              -- 4-digit mechanical counter drums (80x118, gap 10)
+              local d1000 = createImage(root.widget, { src = SCRIPT_PATH .. "d0.bin", x = CX - 175, y = CY - 49 })
+              local d100  = createImage(root.widget, { src = SCRIPT_PATH .. "d0.bin", x = CX - 85,  y = CY - 49 })
+              local d10   = createImage(root.widget, { src = SCRIPT_PATH .. "d0.bin", x = CX + 5,   y = CY - 49 })
+              local d1    = createImage(root.widget, { src = SCRIPT_PATH .. "d0.bin", x = CX + 95,  y = CY - 49 })
+
+              local count = 0
+
+              local function renderCount()
+                  local v = count % 10000
+                  local a = math.floor(v / 1000) % 10
+                  local b = math.floor(v / 100) % 10
+                  local c = math.floor(v / 10) % 10
+                  local e = v % 10
+                  pcall(function()
+                      d1000.widget:set { src = SCRIPT_PATH .. "d" .. a .. ".bin" }
+                      d100.widget:set  { src = SCRIPT_PATH .. "d" .. b .. ".bin" }
+                      d10.widget:set   { src = SCRIPT_PATH .. "d" .. c .. ".bin" }
+                      d1.widget:set    { src = SCRIPT_PATH .. "d" .. e .. ".bin" }
+                  end)
+              end
+
+              local function addHitBox(x, y, w, h, cb)
+                  local btn = lvgl.Object(root.widget, {
+                      x = x,
+                      y = y,
+                      w = w,
+                      h = h,
+                      bg_opa = 0,
+                      border_width = 0,
+                      outline_width = 0,
+                      pad_all = 0,
+                      clickable = true,
+                  })
+                  pcall(function()
+                      if lvgl.FLAG and lvgl.FLAG.CLICKABLE then
+                          btn:add_flag(lvgl.FLAG.CLICKABLE)
+                      end
+                  end)
+                  pcall(function()
+                      btn:onevent(lvgl.EVENT.CLICKED, function(obj, code)
+                          cb()
+                      end)
+                  end)
+                  return btn
+              end
+
+              local function buzz()
+                  pcall(function()
+                      local v = require("vibrator")
+                      if v and v.vibrate then v.vibrate({ mode = "short" }) end
+                  end)
+              end
+
+              local function doPlus()
+                  count = (count + 1) % 10000
+                  renderCount()
+                  buzz()
+              end
+
+              local function doMinus()
+                  if count > 0 then
+                      count = count - 1
+                  else
+                      count = 0
+                  end
+                  renderCount()
+                  buzz()
+              end
+
+              local function doReset()
+                  count = 0
+                  renderCount()
+                  buzz()
+              end
+
+              -- Generous touch zones:
+              -- 1. Tap anywhere on 4-drum counter window => +1
+              addHitBox(CX - 188, CY - 55, 376, 130, doPlus)
+              -- 2. Tap emerald "TAP +1" button => +1
+              addHitBox(CX - 22, CY + 95, 174, 80, doPlus)
+              -- 3. Tap dark "-1" button => -1
+              addHitBox(CX - 152, CY + 95, 122, 80, doMinus)
+              -- 4. Tap red reset pill top-right => 0000
+              addHitBox(CX + 54, CY - 103, 118, 48, doReset)
+
+              -- Live clock subscriptions
+              pcall(function()
+                  dataman.subscribe("timeHour", tH1.widget, function(obj, value)
+                      local hr = value // 0x100
+                      if hr > 23 then hr = value % 24 end
+                      tH1.widget:set { src = SCRIPT_PATH .. "t" .. math.floor(hr / 10) .. ".bin" }
+                      tH2.widget:set { src = SCRIPT_PATH .. "t" .. (hr % 10) .. ".bin" }
+                  end)
+              end)
+
+              pcall(function()
+                  dataman.subscribe("timeMinute", tM1.widget, function(obj, value)
+                      local mn = value // 0x100
+                      if mn > 59 then mn = value % 60 end
+                      tM1.widget:set { src = SCRIPT_PATH .. "t" .. math.floor(mn / 10) .. ".bin" }
+                      tM2.widget:set { src = SCRIPT_PATH .. "t" .. (mn % 10) .. ".bin" }
+                  end)
+              end)
+
+              renderCount()
+          end
+
+          entry()
+          """
+
+          combined = 'local lvgl = require("lvgl")\nlocal dataman = require("dataman")\n' + root_lua + "\n" + image_lua + "\n" + body_lua
+          open("proj/app/lua/main.lua", "w", encoding="utf-8").write(combined)
+
+          fprj = """<?xml version="1.0" encoding="utf-8" ?>
+          <FaceProject DeviceType="462">
+              <Screen Title="Tally Counter" Bitmap="preview.png">
+                  <Widget Shape="34" Name="app_lua%2Fmain.lua" X="0" Y="0" Width="466" Height="466" Alpha="0" />
+              </Screen>
+          </FaceProject>
+          """
+          open("proj/tally_counter.fprj", "w", encoding="utf-8").write(fprj)
+          PYEOF
+          python convert.py
+
+      - name: Compile .face
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path images, proj\images | Out-Null
+          Copy-Item -Path "proj\images\*" -Destination "images" -Force -ErrorAction SilentlyContinue
+          $compiler = Get-ChildItem -Path easyface -Recurse -Include "Compiler.exe","compile.exe" | Select-Object -First 1
+          & $compiler.FullName -b (Resolve-Path "proj\tally_counter.fprj").Path output "Tally_Counter_WatchS5.face" 960600001
+          Get-ChildItem -Path "output","proj\output" -Include "*.face","*.bin" -Recurse -ErrorAction SilentlyContinue | Copy-Item -Destination dist -Force
+          Write-Host "=== Files in dist ==="
+          Get-ChildItem -Path dist
+
+      - name: Upload Tally Counter Watchface
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tally_Counter_Watchface
+          path: dist/
